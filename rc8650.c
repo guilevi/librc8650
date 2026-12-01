@@ -176,10 +176,12 @@ extern int trace, verbose, enable_counting, m32c_p6_driven;
    not one rate: the formant setting (nF) moves it between about 9.1 and
    10.9 kHz - that is how the chip shifts every formant at once - and real-time
    playback (n#, n%) sets it anywhere from 4 to 11 kHz.  The library delivers
-   one rate, so hook_dac resamples to it.  NOMINAL_PERIOD is the D/A period, in
-   f1 cycles, that output samples are spaced at: TA3 = 736, the value for
-   speech at the default 5F and for the tone and DTMF generators, which divides
-   by 737.  At that period the resampler passes samples through untouched.
+   one rate, so hook_dac resamples to it - unless the s16 path is rendering the
+   staircase, which takes each sample with its own period.  NOMINAL_PERIOD is
+   the D/A period, in f1 cycles, that output samples are spaced at: TA3 = 736,
+   the value for speech at the default 5F and for the tone and DTMF generators,
+   which divides by 737.  At that period the resampler passes samples through
+   untouched.
 
    The RC8660 goes much further: its formant setting runs 0F-99F, seven
    cycles a step, from 1087 cycles (6.8 kHz) to 394 (18.7 kHz).  Above the
@@ -245,6 +247,7 @@ struct rc8650
   size_t ser_head, ser_tail;
 
   unsigned char pcm[PCM_CAP];
+  unsigned pcm_per[PCM_CAP];	/* f1 cycles each of those is held for */
   size_t pcm_head, pcm_tail;
 
   rc8650_index_mark mark[MARK_CAP];
@@ -312,17 +315,21 @@ struct rc8650
   unsigned lowpass_req;		/* the corner asked for, before clamping */
   unsigned lowpass_order;	/* 1 or 2 */
   unsigned out_rate;		/* s16 path's rate; 0 = the D/A's own */
-  unsigned dac_rate;		/* D/A rate the staircase is held at */
+  unsigned dac_rate;		/* D/A rate the staircase is held at, at the
+				   default sample clock */
   double sc_acc;		/* staircase: level x time in this output sample */
   double sc_fill;		/* staircase: how much of it is filled, 0..1 */
   double sc_level;		/* staircase: the D/A sample being held */
   double sc_left;		/* staircase: how much of its period is left */
   double rs_hist[8];		/* staircase: the chip's last 8 samples, for
 				   resampling them to a different D/A rate */
+  unsigned rs_per[8];		/* the f1 period of each of those */
   double rs_phase;		/* where the next held sample falls after
 				   rs_hist[3], in chip samples */
   double lq[64];		/* staircase: levels waiting to be held */
+  double lq_t[64];		/* and for how long, in output samples */
   unsigned lq_head, lq_n;
+  unsigned sc_period;		/* f1 period of the last sample taken */
   double b0, b1, b2, a1, a2;	/* biquad coefficients */
   double x1, x2, y1, y2;	/* biquad state */
 };
@@ -342,11 +349,16 @@ static rc8650_t *the_engine = NULL;
 static void
 biquad_reset (rc8650_t *e)
 {
+  int i;
+
   e->x1 = e->x2 = e->y1 = e->y2 = 0.0;
   e->sc_acc = e->sc_fill = e->sc_level = e->sc_left = 0.0;
   memset (e->rs_hist, 0, sizeof e->rs_hist);
+  for (i = 0; i < 8; i++)
+    e->rs_per[i] = NOMINAL_PERIOD;
   e->rs_phase = 0.0;
   e->lq_head = e->lq_n = 0;
+  e->sc_period = NOMINAL_PERIOD;
 }
 
 /* The low-pass at whichever rate the s16 path runs: a second-order
@@ -969,10 +981,21 @@ hook_tx (unsigned char b)
    delivery at a time, so a sample counted here but dropped by a full ring
    would leave every later marker permanently one sample out of reach. */
 static void
+dac_put (rc8650_t *e, unsigned char v, unsigned period)
+{
+  size_t at = e->pcm_head;
+
+  if (ring_put (e->pcm, PCM_CAP, &e->pcm_head, e->pcm_tail, v))
+    {
+      e->pcm_per[at] = period;
+      e->samples_out++;
+    }
+}
+
+static void
 dac_out (rc8650_t *e, unsigned char v)
 {
-  if (ring_put (e->pcm, PCM_CAP, &e->pcm_head, e->pcm_tail, v))
-    e->samples_out++;
+  dac_put (e, v, NOMINAL_PERIOD);
 }
 
 /* D/A writes the CPU makes itself, rather than the DMA on the sample clock,
@@ -1056,13 +1079,26 @@ hook_dac (unsigned char v)
      5 kHz back down into the band.  So there each output sample is instead
      the D/A's level averaged over its period, each D/A sample held for the
      period programmed when it was written: the same box the code-driven
-     path uses. */
+     path uses.
+
+     None of that happens while the s16 path renders the staircase: it wants
+     the D/A's own samples and how long each is held, because a D/A whose
+     clock changes takes its images with it.  Resampling first pinned them
+     about 10,017 Hz whatever the formant setting, and cut the RC8660's faster
+     ones off at 5 kHz. */
   {
     long p = m32c_rc865x_dac_period ();
 
     if (p < MIN_PERIOD)
       p = NOMINAL_PERIOD;
-    if (p < NOMINAL_PERIOD && e->rs_have)
+    if (e->out_rate)
+      {
+	dac_put (e, v, (unsigned) p);
+	e->rs_have = 0;		/* if it is used again, it starts afresh */
+	e->ds_fill = 0;
+	e->ds_acc = 0;
+      }
+    else if (p < NOMINAL_PERIOD && e->rs_have)
       {
 	long left = p, take;
 
@@ -1934,20 +1970,11 @@ pcm_available (rc8650_t *e)
   return (e->pcm_head + PCM_CAP - e->pcm_tail) % PCM_CAP;
 }
 
-size_t
-rc8650_read (rc8650_t *e, uint8_t *pcm, size_t max_samples, int *done)
+/* Run the CPU until max_samples are waiting, or the chip stops producing.
+   The body of both reads. */
+static void
+pump (rc8650_t *e, size_t max_samples)
 {
-  size_t n;
-
-  if (done)
-    *done = 0;
-  if (!e || !pcm || !max_samples || !e->booted)
-    {
-      if (done)
-	*done = 1;
-      return 0;
-    }
-
   /* Run until we can satisfy the request, or the chip finishes.
    *
    * The early break is what keeps the tail of an utterance playable.  Ending
@@ -1981,7 +2008,23 @@ rc8650_read (rc8650_t *e, uint8_t *pcm, size_t max_samples, int *done)
   e->audio_pump = 0;
   if (!e->work)
     cd_flush (e);
+}
 
+size_t
+rc8650_read (rc8650_t *e, uint8_t *pcm, size_t max_samples, int *done)
+{
+  size_t n;
+
+  if (done)
+    *done = 0;
+  if (!e || !pcm || !max_samples || !e->booted)
+    {
+      if (done)
+	*done = 1;
+      return 0;
+    }
+
+  pump (e, max_samples);
   n = ring_get (e->pcm, PCM_CAP, e->pcm_head, &e->pcm_tail, pcm,
 		max_samples);
   e->samples_read += n;
@@ -1991,25 +2034,43 @@ rc8650_read (rc8650_t *e, uint8_t *pcm, size_t max_samples, int *done)
   return n;
 }
 
+/* Queue a level to be held for one D/A period, in output samples.  dac_rate is
+   the rate at the default sample clock; period says where the firmware has
+   that clock now, and the D/A's rate moves with it. */
+static void
+stair_queue (rc8650_t *e, double level, unsigned period)
+{
+  unsigned at;
+
+  if (e->lq_n >= 64)
+    return;
+  at = (e->lq_head + e->lq_n++) % 64;
+  e->lq[at] = level;
+  e->lq_t[at] = (double) e->out_rate / e->dac_rate
+    * ((double) period / NOMINAL_PERIOD);
+}
+
 /* One chip sample in, the levels the D/A holds out: the sample itself
    when the D/A runs at the chip's rate, otherwise the chip's stream
    resampled to the D/A's (Lanczos, a = 4), so a D/A clocked differently
    moves the images and nothing else - pitch, formants and timing stay
    where the chip put them.  Latency is four chip samples. */
 static void
-stair_push (rc8650_t *e, double level)
+stair_push (rc8650_t *e, double level, unsigned period)
 {
   double step;
   int j;
 
+  e->sc_period = period;
   if (e->dac_rate == RC8650_SAMPLE_RATE)
     {
-      if (e->lq_n < 64)
-	e->lq[(e->lq_head + e->lq_n++) % 64] = level;
+      stair_queue (e, level, period);
       return;
     }
   memmove (e->rs_hist, e->rs_hist + 1, 7 * sizeof e->rs_hist[0]);
+  memmove (e->rs_per, e->rs_per + 1, 7 * sizeof e->rs_per[0]);
   e->rs_hist[7] = level;
+  e->rs_per[7] = period;
   step = (double) RC8650_SAMPLE_RATE / e->dac_rate;
   while (e->rs_phase < 1.0)
     {
@@ -2024,8 +2085,8 @@ stair_push (rc8650_t *e, double level)
 	  sum += w * e->rs_hist[3 + j];
 	  wsum += w;
 	}
-      if (e->lq_n < 64)
-	e->lq[(e->lq_head + e->lq_n++) % 64] = sum / wsum;
+      /* This level falls in the span rs_hist[3] was held for. */
+      stair_queue (e, sum / wsum, e->rs_per[3]);
       e->rs_phase += step;
     }
   e->rs_phase -= 1.0;
@@ -2037,7 +2098,7 @@ stair_push (rc8650_t *e, double level)
 static size_t
 stair_hold (rc8650_t *e, int16_t *pcm, size_t total, size_t max)
 {
-  double per = (double) e->out_rate / e->dac_rate, take;
+  double take;
 
   while (total < max)
     {
@@ -2046,9 +2107,9 @@ stair_hold (rc8650_t *e, int16_t *pcm, size_t total, size_t max)
 	  if (!e->lq_n)
 	    break;
 	  e->sc_level = e->lq[e->lq_head];
+	  e->sc_left = e->lq_t[e->lq_head];
 	  e->lq_head = (e->lq_head + 1) % 64;
 	  e->lq_n--;
-	  e->sc_left = per;
 	}
       take = 1.0 - e->sc_fill;
       if (take > e->sc_left)
@@ -2075,19 +2136,22 @@ rc8650_read_s16 (rc8650_t *e, int16_t *pcm, size_t max_samples, int *done)
   size_t total = 0;
   int d = 0;
 
-  if (e && e->out_rate)
+  if (e && pcm && max_samples && e->booted && e->out_rate)
     {
       /* The D/A as it really is: a staircase, each level held for one D/A
-	 period (out_rate / dac_rate output samples, rarely a whole number),
-	 and every output sample the level averaged over its own span - so the
+	 period (out_rate / dac_rate output samples at the default sample
+	 clock, rarely a whole number; longer or shorter as the formant
+	 setting and real-time playback move that clock), and every output sample the level averaged over its own span - so the
 	 images either side of each multiple of the D/A rate come out at the
 	 strength the sample-and-hold gives them, under the low-pass, instead
 	 of being removed by whatever resamples the 10 kHz stream later.
 
-	 Only as many chip samples are pulled as are sure to fit; the levels
-	 the last of them makes that the buffer cannot take wait in lq, and a
-	 level a buffer shorter than a D/A period cannot take whole is held
-	 over in sc_level/sc_left.  The short-read rule below still holds. */
+	 As many chip samples are asked for as should fit if the clock stays
+	 where the last one left it.  Should it slow down partway, those that
+	 do not fit stay in the ring; the levels the last one taken makes that
+	 the buffer cannot take wait in lq, and a level a buffer shorter than a
+	 D/A period cannot take whole is held over in sc_level/sc_left.  The
+	 short-read rule below still holds. */
       double per = (double) e->out_rate / e->dac_rate;
       double per_in = (double) e->out_rate / RC8650_SAMPLE_RATE;
 
@@ -2100,17 +2164,27 @@ rc8650_read_s16 (rc8650_t *e, int16_t *pcm, size_t max_samples, int *done)
 	  if (total >= max_samples)
 	    break;
 
-	  /* As many chip samples as are sure to fit, at least one. */
+	  /* As many chip samples as should fit, at least one. */
 	  {
-	    double room = (double) (max_samples - total) - per - 2.0;
-	    want = room > per_in ? (size_t) (room / per_in) : 1;
+	    double clock = (double) e->sc_period / NOMINAL_PERIOD;
+	    double room = (double) (max_samples - total) - per * clock - 2.0;
+	    want = room > per_in * clock ? (size_t) (room / (per_in * clock)) : 1;
 	  }
 	  if (want > sizeof tmp)
 	    want = sizeof tmp;
-	  n = rc8650_read (e, tmp, want, &d);
-	  for (i = 0; i < n; i++)
+	  pump (e, want);
+	  n = pcm_available (e);
+	  if (n > want)
+	    n = want;
+	  d = n == 0 && !e->work;
+	  for (i = 0; i < n && total < max_samples; i++)
 	    {
-	      stair_push (e, (tmp[i] - 128) * 256.0 * OUT_GAIN);
+	      unsigned char v = e->pcm[e->pcm_tail];
+	      unsigned period = e->pcm_per[e->pcm_tail];
+
+	      e->pcm_tail = (e->pcm_tail + 1) % PCM_CAP;
+	      e->samples_read++;
+	      stair_push (e, (v - 128) * 256.0 * OUT_GAIN, period);
 	      total = stair_hold (e, pcm, total, max_samples);
 	    }
 	  if (n < want)

@@ -200,7 +200,7 @@ How the samples are resampled is a choice too, because real products differ:
 | Mode | Calls | Sounds like |
 |---|---|---|
 | Smooth (default) | nothing | the 10 kHz stream, which whatever plays it interpolates; nothing above 5 kHz |
-| D/A staircase | `rc8650_set_output_rate(e, 48000)` | each sample held for a whole D/A period, so the mirror images of the speech either side of 10, 20, 30 kHz are there, under the low-pass |
+| D/A staircase | `rc8650_set_output_rate(e, 48000)` | each sample held for a whole D/A period, so the mirror images of the speech either side of 10, 20, 30 kHz are there - or of wherever the formant setting has moved the D/A to, under the low-pass |
 | BookPort | the above, plus `rc8650_set_dac_rate(e, 10488)`, `rc8650_set_lowpass_order(e, 1)`, `rc8650_set_lowpass_hz(e, 5000)` | one measured unit (below) |
 
 The BookPort figures come from a recording of an APH BookPort saying
@@ -213,7 +213,9 @@ The BookPort figures come from a recording of an APH BookPort saying
   4.7% fast would raise both by 4.7%, and on all six firmware images the
   formant setting moves pitch, formants and the D/A rate together. So
   `rc8650_set_dac_rate` moves only the images: the chip's stream is
-  resampled to the D/A rate before it is held.
+  resampled to the D/A rate before it is held. The 10,488 Hz is at the default
+  formant and scales with the chip's sample clock like the plain staircase;
+  that a BookPort's does is assumed, as the recording is at one setting.
 - **Chip settings.** It speaks with treble tone (`2X`: the spectral match
   goes from 0.992 to 0.997 correlation) and about 12% faster than the
   default, between `2S` and `3S` on the V86 scale. Those are ordinary voice
@@ -222,8 +224,9 @@ The BookPort figures come from a recording of an APH BookPort saying
   every band from 300 Hz to 20 kHz within about 1 dB of the recording,
   except 4.5-6 kHz beside the D/A's Nyquist frequency, within 4 dB.
 
-`rc8650_samples_read` and index-marker positions stay in D/A samples whatever
-the output rate, so marker sync needs no change. The NVDA add-on offers these
+`rc8650_samples_read` and index-marker positions count D/A samples when an
+output rate is set and the library's 10,017 Hz samples when it is not. They
+always count the same thing as each other, so marker sync needs no change. The NVDA add-on offers these
 as its Resampling setting, and the Mac app on its Output tab (its own
 resampler, `OutputStage`, implements the same three).
 
@@ -341,7 +344,8 @@ follow-on utterances matched a clean one byte for byte; the stop costs about
 ### Sample rate
 
 `RC8650_SAMPLE_RATE` is 10017 Hz, and everything the library returns is at that
-one rate. Resample if your output device needs something else.
+one rate unless `rc8650_set_output_rate` asks for another. Resample if your
+output device needs something else.
 
 The chip's own D/A rate is not fixed. Its sample clock is timer A3, which the
 firmware reprograms: the 7.3728 MHz crystal divided by 737 for speech at the
@@ -351,6 +355,30 @@ the formant settings `0F` to `9F`, and by whatever real-time playback (`n#`,
 rate by linear interpolation, using each sample's real duration. At the default
 divider it is a straight copy, so speech at `5F` comes out byte for byte as the
 D/A wrote it.
+
+**The staircase does not go through that.** With `rc8650_set_output_rate` set,
+each D/A sample keeps the timer A3 period it was written under and is held for
+exactly that long, so the D/A rate moves as it does on the chip. It used to be
+made from the 10,017 Hz stream, which pinned the images to 10,017 Hz whatever
+the formant setting and, on the RC8660's faster ones, removed everything above
+5 kHz. Where the images mirror, measured from the unfiltered 48 kHz output by
+matching each side of the mirror, against the period the firmware programs:
+
+| | Period | Expected | Measured | Before |
+|---|---|---|---|---|
+| RC8650 `0F` | 812 | 9,092 Hz | 9,091 Hz | 10,018 Hz |
+| RC8650 `5F` | 737 | 10,017 Hz | 10,018 Hz | 10,018 Hz |
+| RC8650 `9F` | 677 | 10,905 Hz | 10,904 Hz | 10,018 Hz |
+| RC8660 `0F` | 1087 | 6,792 Hz | 6,791 Hz | 10,018 Hz |
+| RC8660 `50F` | 737 | 10,017 Hz | 10,018 Hz | 10,018 Hz |
+| RC8660 `75F` | 562 | 13,136 Hz | 13,137 Hz | 10,018 Hz |
+| RC8660 `99F` | 394 | 18,737 Hz | 18,738 Hz | 10,018 Hz |
+
+Pitch and speed already followed the setting and are unchanged, and at the
+default formant the output is the same byte for byte. Voices carry their own
+formant preset, so most are affected without touching the setting: the D/A
+runs at 10.4 kHz for the RC8650's Robo Robert, and at 7.5 kHz for the RC8660's
+Goliath and 18.4 kHz for its Alvin.
 
 **The formant setting is a clock change, and nothing else.** That is how the
 chip moves every formant at once: `0F` to `9F` produce the same samples, played
@@ -560,7 +588,7 @@ firmware v3.44):
 | Voices `0O`-`10O` (RC8650: 0-7) | all eleven speak, each distinct |
 | Protocol Options `nG` | powers up at `144G`: V86 and bit 4, R50. Clear R50 - `129G` (V86 + STM, the RC8650's usual value) does - and the chip emulates the RC8650: `nO` wraps voices 8-10 onto 0-2, formant runs 0-9 and `12?` is 23 bytes. Both front ends sent `129G` before every utterance until this was found; they now build `nG` from `rc8650_profile.por_default` |
 | Speed `0S`-`13S` (RC8650: 0-9) | monotonic, 25,180 down to 10,042 samples for one sentence |
-| Formant `0F`-`99F` (RC8650: 0-9) | the sample clock again, seven f1 cycles a step: 1,087 cycles (6.8 kHz) at `0F`, 737 at `50F`, 394 (18.7 kHz) at `99F`. Above the 10 kHz output rate the library now averages rather than interpolates, and its floor on a believable period dropped from 512 cycles (which had silently pinned everything above about `84F` to the default) to 64 |
+| Formant `0F`-`99F` (RC8650: 0-9) | the sample clock again, seven f1 cycles a step: 1,087 cycles (6.8 kHz) at `0F`, 737 at `50F`, 394 (18.7 kHz) at `99F`. Above the 10 kHz output rate the library averages rather than interpolates (the staircase does neither, see "Sample rate"), and its floor on a believable period dropped from 512 cycles (which had silently pinned everything above about `84F` to the default) to 64 |
 | Index markers `0I`-`255I` (RC8650: 0-99) | captured to 255 when the firmware is an RC8660; `rc8650_max_index_mark()` says which. With status messages on, markers 66, 69, 101, 102, 115 and 116 are consumed as status |
 | `12?` | 27 bytes: the RC8650's 23, then free recording memory (16 bits, `FF FF` = -1, "RC8650 library present") and the number of files (16 bits) |
 | Sinusoidal generator `nJaaaabbbb` | plays; `n` is the duration in 10 ms steps and `aaaa`/`bbbb` the two frequencies in Hz. The RC8650's `nJ` + three bytes form produces nothing, as the datasheet implies |
