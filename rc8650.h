@@ -34,9 +34,10 @@
 extern "C" {
 #endif
 
-/* Sample rate of everything the library returns.  The chip's own D/A rate
- * moves with the formant setting (nF) and real-time playback (n#, n%); the
- * library resamples it to this one.  The default D/A rate is the 7.3728 MHz
+/* Sample rate of everything the library returns, unless
+ * rc8650_set_output_rate says otherwise.  The chip's own D/A rate moves with
+ * the formant setting (nF) and real-time playback (n#, n%); the library
+ * resamples it to this one.  The default D/A rate is the 7.3728 MHz
  * crystal divided by 737, 10003.8 Hz, so this nominal figure is 0.14% high -
  * see "Sample rate" in README.md. */
 #define RC8650_SAMPLE_RATE 10017
@@ -146,7 +147,11 @@ void rc8650_set_status_messages (rc8650_t *e, int on);
 /* Render up to max_samples of unsigned 8-bit PCM, running the CPU as needed.
  * Returns the number of samples written, which is 0 once the chip has spoken
  * everything queued.  If done is non-NULL it is set to 1 when the engine has
- * gone idle with nothing left to say. */
+ * gone idle with nothing left to say.
+ *
+ * The rate is RC8650_SAMPLE_RATE - except while rc8650_set_output_rate has the
+ * s16 path rendering the staircase, when these are the D/A's own samples at
+ * whatever rate the chip is running it.  Use rc8650_read_s16 then. */
 size_t rc8650_read (rc8650_t *e, uint8_t *pcm, size_t max_samples, int *done);
 
 /* As rc8650_read(), converted to signed 16-bit host-endian and passed through
@@ -187,14 +192,21 @@ void rc8650_set_lowpass_order (rc8650_t *e, unsigned order);
  * At 10 kHz those images cannot exist, so this is the only way to hear a
  * product that leaves them in.
  *
- * Index markers and rc8650_samples_read stay in D/A samples, so a caller that
- * syncs markers against them needs no change.  rc8650_get_output_rate says
+ * The D/A period is the chip's own, so the images move with the formant
+ * setting and real-time playback as they do on the chip: 9.1 to 10.9 kHz
+ * across 0F-9F on the RC8650, 6.8 to 18.7 kHz across 0F-99F on the RC8660,
+ * whose faster settings then also keep the speech they have above 5 kHz.
+ *
+ * Index markers and rc8650_samples_read count D/A samples here, and the
+ * library's fixed-rate samples when hz is 0.  They count the same thing as
+ * each other in both, so a caller that syncs markers against them needs no
+ * change.  rc8650_get_output_rate says
  * what rate rc8650_read_s16 is delivering. */
 void rc8650_set_output_rate (rc8650_t *e, unsigned hz);
 unsigned rc8650_get_output_rate (rc8650_t *e);
 
-/* The D/A rate the staircase is held at, for rc8650_set_output_rate's path.
- * It moves the images and nothing else: at any rate but RC8650_SAMPLE_RATE
+/* The D/A rate the staircase is held at, for rc8650_set_output_rate's path,
+ * at the chip's default sample clock; it scales with that clock.  It moves the images and nothing else: at any rate but RC8650_SAMPLE_RATE
  * the chip's stream is resampled to it first (Lanczos, a = 4), so pitch,
  * formants and timing stay as the chip made them.  That is what a BookPort
  * recording shows: images mirrored about 10,488 Hz, with the fundamental and

@@ -145,10 +145,22 @@ def one(driverDir, dylib, image):
 		not same, "identical audio: %r" % same)
 
 	# Each resampling: the player follows the output rate, and every chip
-	# sample becomes output_rate / 10017 output samples whatever the D/A
-	# rate - a BookPort's faster D/A moves the images, not the timing.
+	# sample becomes output_rate / 10017 output samples at the default formant
+	# whatever the D/A rate - a BookPort's faster D/A moves the images, not
+	# the timing. Away from it the staircases hold each sample for the period
+	# the firmware programs into timer A3, which is how the formant setting
+	# works: 812 f1 cycles less 15 a step on the RC8650, 1087 less 7 on the
+	# RC8660, against 737 at the default. The voice in force here is the last
+	# one, whose preset formant is not the default on either chip.
 	# Measured against the chip's own sample count, since the same sentence
 	# twice need not come out the same length.
+	def clock(formant):
+		period = 812 - 15 * formant if chip == 8650 else 1087 - 7 * formant
+		return period / 737.0
+
+	preset = driver._voicePresets[driver._voice][2]
+	check("%s: %s's preset formant (%d) is off the default"
+		% (name, voices[driver._voice].displayName, preset), clock(preset) != 1.0)
 	ratios = {}
 	driver._player.fed.clear()
 	lib, h = driver._rc.lib, driver._rc.handle
@@ -169,8 +181,34 @@ def one(driverDir, dylib, image):
 		check("%s: %s resampling plays at %d Hz, %.4f samples per D/A sample"
 			% (name, mode, rate, ratios[mode]),
 			player.samplesPerSec == rate and dacSamples > 5000
-			and abs(ratios[mode] / (rate / float(dac)) - 1) < 0.002,
+			and abs(ratios[mode] / (rate / float(dac)
+				* (1.0 if mode == "smooth" else clock(preset))) - 1) < 0.002,
 			"%r Hz, %d D/A samples, %d out" % (player.samplesPerSec, dacSamples, out))
+
+	# And the setting itself, at both ends of its range.
+	for mode in ("staircase", "bookport"):
+		driver._set_resampling(mode)
+		for formant in (0, settings["formant"].maxVal):
+			driver._formant = formant
+			for text in ("Ready.", "One two three."):
+				# The first one is there to have the clock already moved when
+				# the second is measured.
+				before = len(done.notified)
+				driver._player.fed.clear()
+				startDac = lib.rc8650_samples_read(h)
+				driver.speak([text])
+				deadline = time.time() + 60
+				while len(done.notified) == before and time.time() < deadline:
+					time.sleep(0.05)
+			dacSamples = lib.rc8650_samples_read(h) - startDac
+			out = len(driver._player.fed) // 2
+			ratio = out / float(max(dacSamples, 1))
+			check("%s: %s at formant %d holds each sample %.4f output samples"
+				% (name, mode, formant, ratio),
+				dacSamples > 5000
+				and abs(ratio / (48000 / 10017.0 * clock(formant)) - 1) < 0.002,
+				"%d D/A samples, %d out" % (dacSamples, out))
+	driver._set_resampling("smooth")
 
 	driver.adoptFirmwareDefaults()
 	check("%s: adoptFirmwareDefaults starts from the voice's preset" % name,

@@ -467,13 +467,16 @@ class SynthDriver(SynthDriver):
 	# put mirror images of the speech either side of every multiple of the
 	# sample rate, for the output filter to soften (the datasheet's 3 kHz
 	# filter leaves them faintly audible) or not. "staircase" renders exactly
-	# that at 48 kHz, then applies the output filter chosen above.
+	# that at 48 kHz, then applies the output filter chosen above. The sample
+	# rate is the chip's own, so the images move with Formant frequency (and
+	# with the voices' formant presets) as they do on the chip.
 	#
 	# "bookport" is one particular unit, measured from a recording of a
 	# BookPort saying "BookPort 2.4.0.0 ready": its D/A images mirror about
 	# 10,488 Hz rather than 10,017, while its pitch and formants are the
 	# stock firmware's - so the library resamples the speech to that rate
 	# before holding it, which moves the images and leaves the voice alone.
+	# That figure is at the default formant and scales from there.
 	# Its output filter is a gentle first-order one at 5 kHz, which leaves
 	# much of the images in: the "hissy", brighter BookPort sound. It
 	# overrides the output filter setting. That unit also speaks with treble
