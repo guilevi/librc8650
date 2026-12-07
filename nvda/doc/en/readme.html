@@ -101,7 +101,8 @@ the datasheet's own reference circuit is a 3 kHz low-pass — the default here.
 <tr><td>Resampling</td><td>—</td><td>Not a chip command either: how the
 chip's 10 kHz samples become your sound card's. "Smooth" interpolates between
 them and keeps nothing above 5 kHz. "D/A staircase" holds each sample the way
-the real D/A pin does, at 48 kHz, keeping the faint mirror images that adds
+the real D/A pin does, at 48 kHz, at whatever rate Formant frequency sets the
+chip's sample clock to, keeping the faint mirror images that adds
 above 5 kHz for the output filter to soften; with the filter off, that is the
 bare sound of the pins. "BookPort" is one real unit, measured from a recording:
 its D/A's mirror images sit a little higher than the standard chip's, and its
