@@ -182,7 +182,7 @@
  }
 --- a/sim/m32c/mem.c
 +++ b/sim/m32c/mem.c
-@@ -42,7 +42,248 @@
+@@ -42,7 +42,272 @@
  #include "int.h"
  #include "timer_a.h"
  #endif
@@ -335,7 +335,7 @@
 +   wait loop (RAM 0x1231) polls SAR0 until it catches the fill cursor, so the
 +   current source address must be readable back from 0x20.  On repeat-mode
 +   counter underflow, TCR and the forward-direction pointer reload from the
-+   values latched when the enable bit was set.  */
++   reload registers below; see dma_reload_put for how they are written.  */
 +static struct
 +{
 +  unsigned long sar, dar;
@@ -369,13 +369,37 @@
 +  *mem_ptr (addr + 2) = (v >> 16) & 0x0f;
 +}
 +
-+static void
-+dma_latch (int ch)
++/* SARi, DARi and TCRi each front a reload register.  A write with the
++   channel disabled goes to both the register and its reload register; with
++   it enabled, to the reload register alone, and the transfer in progress runs
++   to the end of its count before it picks the new values up.  Reading gives
++   the live pointer or count, which is what the memory cell holds.
++
++   The firmware relies on this.  Starting a tone or a DTMF digit while DMA0
++   is still running, it writes 0x3FF to TCR0, the count for the next lap of
++   the 1024-byte sample ring.  Taken as the live count, that restarted the
++   lap partway round, and DMA0 ran on past the ring's end into the RAM that
++   follows, mostly zeros - 489 bytes, or 49 ms, in the case traced.  That
++   was a pop in front of the tone, and the tone itself came out short.
++
++   Returns 1 if the offset is one of the three registers (0-2 SAR, 4-6 DAR,
++   8-9 TCR), and so whether the write was a reload-register write.  */
++static int
++dma_reload_put (int ch, int off, unsigned char value)
 +{
-+  int base = 0x20 + ch * 0x10;
-+  dma_init[ch].sar = raw24 (base);
-+  dma_init[ch].dar = raw24 (base + 4);
-+  dma_init[ch].tcr = *mem_ptr (base + 8) | (*mem_ptr (base + 9) << 8);
++  int shift = 8 * (off & 3);
++
++  if (off < 3)
++    dma_init[ch].sar = (dma_init[ch].sar & ~(0xffUL << shift))
++      | ((unsigned long) value << shift);
++  else if (off >= 4 && off < 7)
++    dma_init[ch].dar = (dma_init[ch].dar & ~(0xffUL << shift))
++      | ((unsigned long) value << shift);
++  else if (off == 8 || off == 9)
++    dma_init[ch].tcr = (dma_init[ch].tcr & ~(0xff << shift)) | (value << shift);
++  else
++    return 0;
++  return 1;
 +}
 +
 +static void
@@ -431,7 +455,7 @@
  #define L1_BITS  (10)
  #define L2_BITS  (10)
  #define OFF_BITS (12)
-@@ -205,7 +446,111 @@
+@@ -205,7 +470,111 @@
  
  extern int m32c_disassemble;
  
@@ -543,7 +567,7 @@
  mem_put_byte (int address, unsigned char value)
  {
    unsigned char *m;
-@@ -213,15 +558,31 @@
+@@ -213,15 +582,37 @@
    m = mem_ptr (address);
    if (trace)
      printf (" %02x", value);
@@ -551,9 +575,15 @@
 +    fprintf (stderr, "WR %06x = %02x from pc=%06lx\n", address, value,
 +	     (unsigned long) regs.r_pc);
 +
-+  if (m32c_rc865x && (address == 0x2c || address == 0x3c)
-+      && (value & 0x08) && !(*m & 0x08))
-+    dma_latch (address == 0x2c ? 0 : 1);
++  if (m32c_rc865x && ((address >= 0x20 && address <= 0x29)
++		      || (address >= 0x30 && address <= 0x39)))
++    {
++      int ch = address >= 0x30;
++
++      if (dma_reload_put (ch, address - 0x20 - ch * 0x10, value)
++	  && (*mem_ptr (0x2c + ch * 0x10) & 0x08))
++	return;			/* enabled: the reload register only */
++    }
 +
 +  if (m32c_rc865x && m32c_extflash_armed && address >= 0x80000)
 +    {
@@ -576,7 +606,7 @@
  	int i;
  	if (old_led != value)
  	  {
-@@ -301,21 +662,106 @@
+@@ -301,21 +692,106 @@
        break;
  
      case 0x400:
@@ -688,7 +718,7 @@
  }
  
  void
-@@ -330,7 +776,7 @@
+@@ -330,7 +806,7 @@
  void
  mem_put_hi (int address, unsigned short value)
  {
@@ -697,7 +727,7 @@
      {
        printf ("SimTrace: %06lx %04x\n", regs.r_pc, value);
        return;
-@@ -413,13 +859,123 @@
+@@ -413,13 +889,123 @@
    console_raw = 0;
  }
  #endif
@@ -821,7 +851,7 @@
    switch (address)
      {
  #ifdef HAVE_TERMIOS_H
-@@ -618,3 +1174,245 @@
+@@ -618,3 +1204,245 @@
      }
  }
  #endif
